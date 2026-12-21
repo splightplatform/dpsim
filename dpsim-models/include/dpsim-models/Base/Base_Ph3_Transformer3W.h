@@ -2,29 +2,16 @@
 #include <array>
 #include <dpsim-models/AttributeList.h>
 #include <dpsim-models/Base/Base_Ph1_Transformer3W.h>
+#include <dpsim-models/Base/Base_Ph3_WindingConnection.h>
 #include <dpsim-models/Definitions.h>
 
 namespace CPS {
 namespace Base {
 namespace Ph3 {
 
-
 using Winding3W = CPS::Base::Ph1::Winding3W;
 using CPS::Base::Ph1::AllWindings3W;
 
-// How a winding is physically connected to its three line terminals.
-//
-// Wye:   the star-equivalent topology SP::Ph1::Transformer3W already
-//        implements (phase shift encoded in turns ratio for PF)
-// Delta: three legs (AB, BC, CA) each span two of
-//        this winding's own terminals, and terminal currents are the
-//        superposition of two leg currents. This creates a phase shift
-//        in EMT
-//
-// phaseShift [deg] is only meaningful when connection == Delta 
-// it selects which two lines a given leg bridges and with what polarity
-
-enum class WindingConnection { Wye, Delta };
 
 class Transformer3W {
 public:
@@ -39,15 +26,11 @@ protected:
   Winding3W mReferenceWinding = Winding3W::Primary;
   Bool mReferenceWindingSet = false;
 
-  // Wye by default; set per winding
   std::array<WindingConnection, NumWindings> mWindingConnection{
-      {WindingConnection::Wye, WindingConnection::Wye,
-       WindingConnection::Wye}};
-  // Phase shift [deg] relative to the reference winding
-  // use when corresponding winding's connection is Delta
-  std::array<Real, NumWindings> mPhaseShift{{0., 0., 0.}};
+      {WindingConnection::WyeGrounded, WindingConnection::WyeGrounded,
+       WindingConnection::WyeGrounded}};
 
-  // Star-branch (wye) or leg (delta) resistance/inductance of each winding,
+  // Star-branch resistance/inductance of each winding,
   // per phase [Ohm]/[H], referred to the reference winding
   std::array<Matrix, NumWindings> mResistance{
       {Matrix::Zero(3, 3), Matrix::Zero(3, 3), Matrix::Zero(3, 3)}};
@@ -116,22 +99,16 @@ public:
   WindingConnection windingConnection(Winding3W w) const {
     return mWindingConnection[static_cast<UInt>(w)];
   }
-  Real phaseShift(Winding3W w) const {
-    return mPhaseShift[static_cast<UInt>(w)];
-  }
-
 
   void setReferenceWinding(Winding3W w) {
     mReferenceWinding = w;
     mReferenceWindingSet = true;
   }
 
-  // Marks a winding Delta-connected at the given phase-shift [deg] relative
-  // to the reference winding Leaving a winding defaults to wye 
-  void setWindingConnection(Winding3W w, WindingConnection connection,
-                            Real phaseShiftDeg = 0.) {
-    mWindingConnection[static_cast<UInt>(w)] = connection;
-    mPhaseShift[static_cast<UInt>(w)] = phaseShiftDeg;
+  // Indexed by Winding3W. Must be called before createSubComponents()
+  void setWindingConnections(
+      const std::array<WindingConnection, NumWindings> &c) {
+    mWindingConnection = c;
   }
 
   // Set parameters directly from the star equivalent. R, L are per phase,

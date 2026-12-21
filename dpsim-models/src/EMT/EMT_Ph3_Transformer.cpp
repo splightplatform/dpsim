@@ -9,6 +9,7 @@
 #include <dpsim-models/EMT/EMT_Ph3_Transformer.h>
 
 using namespace CPS;
+using CPS::Base::Ph3::WindingConnection;
 
 EMT::Ph3::Transformer::Transformer(String uid, String name,
                                    Logger::Level logLevel,
@@ -34,7 +35,7 @@ SimPowerComp<Real>::Ptr EMT::Ph3::Transformer::clone(String name) {
   copy->setParameters(mNominalVoltageEnd1, mNominalVoltageEnd2, mRatedPower,
                       std::abs(**mRatio), std::arg(**mRatio), mResistance,
                       mInductance);
-  copy->setZeroSequencePassthrough(mZeroSequencePassthrough); 
+  copy->setWindingConnections(mWindingConnection);
   return copy;
 }
 
@@ -76,6 +77,7 @@ void EMT::Ph3::Transformer::createSubComponents() {
     Real tmpVolt = mNominalVoltageEnd1;
     mNominalVoltageEnd1 = mNominalVoltageEnd2;
     mNominalVoltageEnd2 = tmpVolt;
+    std::swap(mWindingConnection[0], mWindingConnection[1]);
     SPDLOG_LOGGER_INFO(mSLog, "Switching terminals to have first terminal at "
                               "higher voltage side. Updated parameters: ");
     SPDLOG_LOGGER_INFO(
@@ -91,21 +93,14 @@ void EMT::Ph3::Transformer::createSubComponents() {
                        Logger::matrixToString(mInductance));
   }
 
-  // Create T matrix: implements T_ij = N · ( k0/3 + (2/3)·cos(θ + (j − i)·2π/3) ), i, j = 0..2
-  Real N = std::abs(**mRatio); 
-  Real theta = std::arg(**mRatio); 
-  Real k0 = mZeroSequencePassthrough ? 1. : 0.;
-
-  if (theta == 0. && k0 == 1.){
-    mTurnsRatio = N * Matrix::Identity(3,3);
-  } else{
-    mTurnsRatio = Matrix(3,3); 
-    for (int i = 0; i < 3; i++){
-      for (int j = 0; j < 3; j++){
-        mTurnsRatio(i,j) = N * (k0 / 3 + (2./3.) * std::cos(theta + (j - i) * (2*PI/3) ) );
-      }
-    }
-  }
+  // T_ij = N · (k0/3 + (2/3)·cos(θ + (j − i)·2π/3)), i, j = 0..2
+  Real N = std::abs(**mRatio);
+  Real theta = std::arg(**mRatio);
+  Real k0 = (mWindingConnection[0] != WindingConnection::Delta &&
+             mWindingConnection[1] != WindingConnection::Delta)
+                ? 1.
+                : 0.;
+  mTurnsRatio = Math::turnsRatioMatrix(N, theta, k0);
   SPDLOG_LOGGER_INFO(mSLog,
                      "Turns ratio matrix T (N = {}, phase shift = {} [deg], "
                      "k0 = {}) = {}",

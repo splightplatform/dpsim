@@ -46,10 +46,7 @@ private:
   /// Snubber capacitance 2
   Matrix mSnubberCapacitance2;
   /// 3×3 real turns matrix T, v_vn0 = T·v_LV; built in createSubComponents()
-  Matrix mTurnsRatio; 
-  /// k0: true for wye-wye, false when either winding is delta
-  Bool mZeroSequencePassthrough = true; 
-
+  Matrix mTurnsRatio;
 
   /// Boolean for considering resistive losses with sub resistor
   Bool mWithResistiveLosses;
@@ -71,9 +68,6 @@ public:
                      Real ratioAbs, Real ratioPhase, Matrix resistance,
                      Matrix inductance);
 
-  /// Sets wheter zero-sequence passes through (k0=1). Set false if either winding is delta
-  /// It must be called before createSubComponents()
-  void setZeroSequencePassthrough(Bool passthrough) {mZeroSequencePassthrough = passthrough; }
   /// Constructs and registers MNA subcomponents; idempotent.
   void createSubComponents() override;
   /// Initializes component from power flow data

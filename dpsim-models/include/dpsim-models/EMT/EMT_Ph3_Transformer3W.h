@@ -27,7 +27,9 @@ private:
   std::array<std::shared_ptr<EMT::Ph3::Resistor>, NumWindings> mSubResistor;
   std::array<std::shared_ptr<EMT::Ph3::Inductor>, NumWindings> mSubInductor;
 
-  // --- Delta-leg sub-components -------------------------------------------
+  // 3x3 turns matrix per non-reference winding, v_preIdeal = T·v_terminal;
+  // built in createSubComponents()
+  std::array<Matrix, NumWindings> mTurnsRatio;
 
   // --- Snubbers
   std::array<std::shared_ptr<EMT::Ph3::Resistor>, NumWindings>

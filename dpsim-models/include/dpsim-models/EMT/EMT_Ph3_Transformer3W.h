@@ -1,9 +1,11 @@
 #pragma once
 #include <array>
+#include <optional>
 
 #include <dpsim-models/Base/Base_Ph3_Transformer3W.h>
 #include <dpsim-models/CompositePowerComp.h>
 #include <dpsim-models/EMT/EMT_Ph3_Capacitor.h>
+#include <dpsim-models/EMT/EMT_Ph3_IdealStage.h>
 #include <dpsim-models/EMT/EMT_Ph3_Inductor.h>
 #include <dpsim-models/EMT/EMT_Ph3_Resistor.h>
 #include <dpsim-models/Solver/MNAInterface.h>
@@ -27,7 +29,9 @@ private:
   std::array<std::shared_ptr<EMT::Ph3::Resistor>, NumWindings> mSubResistor;
   std::array<std::shared_ptr<EMT::Ph3::Inductor>, NumWindings> mSubInductor;
 
-  // --- Delta-leg sub-components -------------------------------------------
+  // Ideal stage per winding (preIdeal -> terminal), built in
+  // createSubComponents(). Empty when !hasStage(w)
+  std::array<std::optional<IdealStage>, NumWindings> mStage;
 
   // --- Snubbers
   std::array<std::shared_ptr<EMT::Ph3::Resistor>, NumWindings>
@@ -47,7 +51,9 @@ private:
   std::array<UInt, NumWindings> mVnCurrent{{UNUSED_VN, UNUSED_VN, UNUSED_VN}};
 
   Bool mWithResistiveLosses;
-  static UInt virtualNodeCount(Bool withResistiveLosses);
+  // Non-reference windings always have a stage; the reference only when Y or D
+  Bool hasStage(Winding w) const;
+  UInt virtualNodeCount() const;
 
   void assignVirtualNodeSlots();
   void connectWinding(Winding w);

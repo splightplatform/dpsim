@@ -41,7 +41,8 @@ EMT::Ph3::Transformer3W::Transformer3W(String uid, String name,
       mWithResistiveLosses(withResistiveLosses) {
 
   mPhaseType = PhaseType::ABC;
-  setVirtualNodeNumber(virtualNodeCount(withResistiveLosses));
+  // Recounted in createSubComponents() once the connections are known
+  setVirtualNodeNumber(virtualNodeCount());
   setTerminalNumber(NumWindings);
 
   SPDLOG_LOGGER_INFO(mSLog, "Create {} {}", this->type(), name);
@@ -52,9 +53,17 @@ EMT::Ph3::Transformer3W::Transformer3W(String uid, String name,
   **mIntfCurrent = Matrix::Zero(3, NumWindings);
 }
 
-UInt EMT::Ph3::Transformer3W::virtualNodeCount(Bool withResistiveLosses) {
-  // TODO: only wye right now
-  return 1 + (withResistiveLosses ? NumWindings : 0) + 2 * (NumWindings - 1);
+Bool EMT::Ph3::Transformer3W::hasStage(Winding w) const {
+  return !isReferenceWinding(w) ||
+         windingConnection(w) != WindingConnection::WyeGrounded;
+}
+
+UInt EMT::Ph3::Transformer3W::virtualNodeCount() const {
+  UInt stages = 0;
+  for (auto w : AllWindings3W)
+    if (hasStage(w))
+      stages++;
+  return 1 + (mWithResistiveLosses ? NumWindings : 0) + 2 * stages;
 }
 
 void EMT::Ph3::Transformer3W::assignVirtualNodeSlots() {
@@ -69,6 +78,12 @@ void EMT::Ph3::Transformer3W::assignVirtualNodeSlots() {
       mVnPreIdeal[idx(w)] = next++;
       mVnCurrent[idx(w)] = next++;
     }
+  }
+
+  // Reference stage slots go last so YN-referenced layouts don't change
+  if (hasStage(mReferenceWinding)) {
+    mVnPreIdeal[idx(mReferenceWinding)] = next++;
+    mVnCurrent[idx(mReferenceWinding)] = next++;
   }
 
   // check we assign the correct number of virtual nodes
@@ -94,7 +109,7 @@ SimPowerComp<Real>::Ptr EMT::Ph3::Transformer3W::clone(String name) {
   auto copy = Transformer3W::make(name, mLogLevel);
 
   // Named with a suffix so they do not shadow the same-named accessors on
-  // the base class, which the loop below still needs to call
+  // the base class
   std::array<Real, NumWindings> nomVoltageArr{{0., 0., 0.}};
   std::array<Real, NumWindings> ratedPowerArr{{0., 0., 0.}};
   std::array<Real, NumWindings> ratioAbsArr{{0., 0., 0.}};
@@ -114,22 +129,13 @@ SimPowerComp<Real>::Ptr EMT::Ph3::Transformer3W::clone(String name) {
   }
 
   copy->setReferenceWinding(mReferenceWinding);
-  for (auto w : AllWindings3W)
-    copy->setWindingConnection(w, windingConnection(w), phaseShift(w));
+  copy->setWindingConnections(mWindingConnection);
   copy->setParameters(nomVoltageArr, ratedPowerArr, ratioAbsArr,
                       ratioPhaseArr, resistanceArr, inductanceArr);
   return copy;
 }
 
 void EMT::Ph3::Transformer3W::connectWinding(Winding w) {
-  if (windingConnection(w) == WindingConnection::Delta){
-    SPDLOG_LOGGER_ERROR(
-        mSLog,
-        "Transformer3W {}: connectWinding() is not implemented yet for "
-        "delta-leg topologies.",
-        this->name());
-    throw CPS::Exception();
-  }
   const UInt i = idx(w);
   const String tag = windingTag(w);
 
@@ -163,9 +169,9 @@ void EMT::Ph3::Transformer3W::connectWinding(Winding w) {
                        MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
                        MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
   }
-  // for wye winding use same topology as SP_Ph1_Transformer3W.cpp
+  // same star topology as SP_Ph1_Transformer3W.cpp
   auto starEnd = mVirtualNodes[mVnStar]; 
-  auto outerEnd = isReferenceWinding(w) ? node(i) : mVirtualNodes[mVnPreIdeal[i]]; 
+  auto outerEnd = hasStage(w) ? mVirtualNodes[mVnPreIdeal[i]] : node(i);
 
   if (mWithResistiveLosses){
     auto mid = mVirtualNodes[mVnMid[i]]; 
@@ -191,7 +197,56 @@ void EMT::Ph3::Transformer3W::createSubComponents() {
   mSubCompCreated = true;
 
   resolveReferenceWinding();
-  assignVirtualNodeSlots(); 
+
+  // Recount now that the connections are known
+  const UInt numVirtualNodes = virtualNodeCount();
+  if (numVirtualNodes != mNumVirtualNodes) {
+    setVirtualNodeNumber(numVirtualNodes);
+    for (auto vn : mVirtualNodes)
+      vn->initialize(mFrequencies);
+  }
+
+  Bool floating = true;
+  for (auto w : AllWindings3W)
+    if (windingConnection(w) != WindingConnection::Wye)
+      floating = false;
+
+  for (auto w : AllWindings3W) {
+    const UInt i = idx(w);
+    if (!hasStage(w)) {
+      mStage[i].reset();
+      continue;
+    }
+
+    Real N = std::abs(ratio(w));
+    Real theta = std::arg(ratio(w));
+    Bool guard = false;
+    if (isReferenceWinding(w)) {
+      // The reference stage is 1:1 and 0°
+      if (std::abs(ratio(w) - Complex(1., 0.)) > 1e-9) {
+        SPDLOG_LOGGER_ERROR(mSLog,
+                            "Transformer3W {}: reference winding {} ratio is "
+                            "{}, expected 1∠0",
+                            this->name(), windingTag(w),
+                            Logger::complexToString(ratio(w)));
+        throw InvalidArgumentException();
+      }
+      N = 1.;
+      theta = 0.;
+      guard = floating;
+    }
+
+    mStage[i] = idealStage(N, theta, windingConnection(w), guard);
+    SPDLOG_LOGGER_INFO(mSLog,
+                       "Winding {} stage (N = {}, phase shift = {} [deg], "
+                       "floating guard = {}): Cp = {}, Mt = {}, Ci = {}",
+                       windingTag(w), N, theta * 180. / PI, guard,
+                       Logger::matrixToString(mStage[i]->Cp),
+                       Logger::matrixToString(mStage[i]->Mt),
+                       Logger::matrixToString(mStage[i]->Ci));
+  }
+
+  assignVirtualNodeSlots();
   for (auto w : AllWindings3W)
     connectWinding(w);
 
@@ -304,24 +359,17 @@ void EMT::Ph3::Transformer3W::initializeParentFromNodesAndTerminals(
 
   // calculate and star voltage and pre-ideal voltages from load-flow values
   for (auto w : AllWindings3W){
-    if (windingConnection(w) == WindingConnection::Delta){
-      SPDLOG_LOGGER_ERROR(
-          mSLog,
-          "Transformer3W {}: connectWinding() is not implemented yet for "
-          "delta-leg topologies.",
-          this->name());
-      throw CPS::Exception();
-    }
-    
     const UInt i = idx(w);
     MatrixComp vABC = MatrixComp::Zero(3,1); 
     vABC(0,0) = initialSingleVoltage(i); 
     vABC(1,0) = initialSingleVoltage(i) * SHIFT_TO_PHASE_B; 
     vABC(2,0) = initialSingleVoltage(i) * SHIFT_TO_PHASE_C; 
-    referredVoltage[i] = ratio(w) * vABC; 
+    // equals T·vABC for a balanced positive-sequence phasor
+    referredVoltage[i] = ratio(w) * vABC;
     windingImpedance[i] = resistance(w).cast<Complex>() + Complex(0,mNominalOmega) * inductance(w).cast<Complex>();
   
-    if (!isReferenceWinding(w))
+    // For the reference stage this is initialSingleVoltage(ref) (ratio 1∠0)
+    if (hasStage(w))
       mVirtualNodes[mVnPreIdeal[i]]->setInitialVoltage(referredVoltage[i]);
   
     sumCurrent += windingImpedance[i].inverse() * referredVoltage[i];
@@ -350,7 +398,7 @@ void EMT::Ph3::Transformer3W::initializeParentFromNodesAndTerminals(
 
     // seed MNA current and voltages
     MatrixComp outerVoltage = MatrixComp::Zero(3,1);
-    Complex outerVoltageA = isReferenceWinding(w) ? initialSingleVoltage(i) : referredVoltage[i](0,0);
+    Complex outerVoltageA = hasStage(w) ? referredVoltage[i](0,0) : initialSingleVoltage(i);
     outerVoltage(0,0) = outerVoltageA;
     outerVoltage(1,0) = outerVoltageA * SHIFT_TO_PHASE_B;
     outerVoltage(2,0) = outerVoltageA * SHIFT_TO_PHASE_C;
@@ -391,47 +439,24 @@ void EMT::Ph3::Transformer3W::mnaParentInitialize(
 void EMT::Ph3::Transformer3W::stampIdealTransformer(
     SparseMatrixRow &systemMatrix, Winding w) {
 
-  const UInt i = idx(w); 
-  if (isReferenceWinding(w))
-      return; 
-  if (!terminalNotGrounded(i))
-      return; 
-  if (windingConnection(w) == WindingConnection::Delta){
-    SPDLOG_LOGGER_ERROR(
-      mSLog,
-      "Transformer3W {}: stampIdealTransformer() is not implemented yet for "
-      "delta-leg topologies.",
-      this->name());
-      throw CPS::Exception();
-    }
+  const UInt i = idx(w);
+  if (!hasStage(w))
+      return;
 
-  // The ideal transformer imposes v_preIdeal = T * v_terminal and i_terminal = -T * i_branch
-  //
-  //          preIdeal   terminal   current
-  //   preIdeal    .         .        -1
-  //   terminal    .         .         T
-  //   current     1        -T         0
-  // This is stamped once per phase 
-    
-  Real T = ratio(w).real(); 
+  std::array<UInt, 3> preIdeal, terminal, current;
   for (auto &[phase_idx, phase] : phaseMap){
-
-    const UInt preIdeal = mVirtualNodes[mVnPreIdeal[i]]->matrixNodeIndex(phase); 
-    const UInt current = mVirtualNodes[mVnCurrent[i]]->matrixNodeIndex(phase);
-    const UInt terminal = matrixNodeIndex(i, phase_idx); 
-    
-    Math::setMatrixElement(systemMatrix, preIdeal, current, -1.0); 
-    Math::setMatrixElement(systemMatrix, current, preIdeal, 1.0); 
-    Math::setMatrixElement(systemMatrix, terminal, current, T); 
-    Math::setMatrixElement(systemMatrix, current, terminal, -T); 
-
-
-    SPDLOG_LOGGER_INFO(mSLog,
-                       "Ideal transformer for winding {}: preIdeal = {}, "
-                       "terminal = {}, current unknown = {}",
-                       windingTag(w), preIdeal, terminal, current);
+    preIdeal[phase_idx] = mVirtualNodes[mVnPreIdeal[i]]->matrixNodeIndex(phase);
+    current[phase_idx] = mVirtualNodes[mVnCurrent[i]]->matrixNodeIndex(phase);
+    terminal[phase_idx] = matrixNodeIndex(i, phase_idx);
   }
-  
+
+  stampIdealStage(systemMatrix, *mStage[i], preIdeal, terminal, current,
+                  !terminalNotGrounded(i));
+
+  SPDLOG_LOGGER_INFO(mSLog,
+                     "Ideal stage for winding {}: preIdeal = vnode {}, "
+                     "current unknown = vnode {}",
+                     windingTag(w), mVnPreIdeal[i], mVnCurrent[i]);
 }
 
 void EMT::Ph3::Transformer3W::mnaCompApplySystemMatrixStamp(
@@ -480,14 +505,6 @@ void EMT::Ph3::Transformer3W::mnaParentPostStep(
 void EMT::Ph3::Transformer3W::mnaCompUpdateCurrent(const Matrix &leftVector) {
 
   for (auto w : AllWindings3W) {
-    if (windingConnection(w) == WindingConnection::Delta){
-      SPDLOG_LOGGER_ERROR(
-          mSLog,
-          "Transformer3W {}: mnaCompUpdateCurrent() is not implemented yet for "
-          "delta-leg topologies.",
-          this->name());
-      throw CPS::Exception();
-    }
     const UInt i = idx(w);
     (**mIntfCurrent).col(i) = mSubInductor[i]->intfCurrent();
   }
@@ -496,23 +513,15 @@ void EMT::Ph3::Transformer3W::mnaCompUpdateCurrent(const Matrix &leftVector) {
 void EMT::Ph3::Transformer3W::mnaCompUpdateVoltage(const Matrix &leftVector) {
   
   for (auto w : AllWindings3W) {
-    if (windingConnection(w) == WindingConnection::Delta){
-      SPDLOG_LOGGER_ERROR(
-          mSLog,
-          "Transformer3W {}: mnaCompUpdateVoltage() is not implemented yet for "
-          "delta-leg topologies.",
-          this->name());
-      throw CPS::Exception();
-    }
     const UInt i = idx(w);
     for (auto &[phase_idx, phase] : phaseMap){
       const Real vStar = Math::realFromVectorElement(
           leftVector, mVirtualNodes[mVnStar]->matrixNodeIndex(phase));
       const Real vOuter =
-          isReferenceWinding(w)
-              ? Math::realFromVectorElement(leftVector, matrixNodeIndex(i, phase_idx))
-              : Math::realFromVectorElement(
-                    leftVector, mVirtualNodes[mVnPreIdeal[i]]->matrixNodeIndex(phase));
+          hasStage(w)
+              ? Math::realFromVectorElement(
+                    leftVector, mVirtualNodes[mVnPreIdeal[i]]->matrixNodeIndex(phase))
+              : Math::realFromVectorElement(leftVector, matrixNodeIndex(i, phase_idx));
       (**mIntfVoltage)(phase_idx, i) = vOuter - vStar;
     }
   }

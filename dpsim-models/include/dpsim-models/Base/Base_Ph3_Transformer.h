@@ -8,7 +8,10 @@
 
 #pragma once
 
+#include <array>
+
 #include <dpsim-models/AttributeList.h>
+#include <dpsim-models/Base/Base_Ph3_WindingConnection.h>
 #include <dpsim-models/Definitions.h>
 
 namespace CPS {
@@ -16,6 +19,9 @@ namespace Base {
 namespace Ph3 {
 class Transformer {
 protected:
+  /// Connection of end 1 and end 2
+  std::array<WindingConnection, 2> mWindingConnection{
+      {WindingConnection::WyeGrounded, WindingConnection::WyeGrounded}};
   /// Nominal voltage of primary side
   Real mNominalVoltageEnd1;
   /// Nominal voltage of secondary side
@@ -44,6 +50,14 @@ public:
     **mRatio = std::polar<Real>(ratioAbs, ratioPhase);
     mResistance = resistance;
     mInductance = inductance;
+  }
+
+  /// Must be called before createSubComponents()
+  void setWindingConnections(const std::array<WindingConnection, 2> &c) {
+    mWindingConnection = c;
+  }
+  WindingConnection windingConnection(UInt end) const {
+    return mWindingConnection[end];
   }
 };
 } // namespace Ph3

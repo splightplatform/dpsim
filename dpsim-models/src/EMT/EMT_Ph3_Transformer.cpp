@@ -9,6 +9,7 @@
 #include <dpsim-models/EMT/EMT_Ph3_Transformer.h>
 
 using namespace CPS;
+using CPS::Base::Ph3::WindingConnection;
 
 EMT::Ph3::Transformer::Transformer(String uid, String name,
                                    Logger::Level logLevel,
@@ -16,6 +17,7 @@ EMT::Ph3::Transformer::Transformer(String uid, String name,
     : Base::Ph3::Transformer(mAttributes),
       CompositePowerComp<Real>(uid, name, true, true, logLevel) {
   mPhaseType = PhaseType::ABC;
+  mWithResistiveLosses = withResistiveLosses;
   if (withResistiveLosses)
     setVirtualNodeNumber(3);
   else
@@ -34,7 +36,7 @@ SimPowerComp<Real>::Ptr EMT::Ph3::Transformer::clone(String name) {
   copy->setParameters(mNominalVoltageEnd1, mNominalVoltageEnd2, mRatedPower,
                       std::abs(**mRatio), std::arg(**mRatio), mResistance,
                       mInductance);
-  copy->setZeroSequencePassthrough(mZeroSequencePassthrough); 
+  copy->setWindingConnections(mWindingConnection);
   return copy;
 }
 
@@ -76,6 +78,7 @@ void EMT::Ph3::Transformer::createSubComponents() {
     Real tmpVolt = mNominalVoltageEnd1;
     mNominalVoltageEnd1 = mNominalVoltageEnd2;
     mNominalVoltageEnd2 = tmpVolt;
+    std::swap(mWindingConnection[0], mWindingConnection[1]);
     SPDLOG_LOGGER_INFO(mSLog, "Switching terminals to have first terminal at "
                               "higher voltage side. Updated parameters: ");
     SPDLOG_LOGGER_INFO(
@@ -91,26 +94,39 @@ void EMT::Ph3::Transformer::createSubComponents() {
                        Logger::matrixToString(mInductance));
   }
 
-  // Create T matrix: implements T_ij = N · ( k0/3 + (2/3)·cos(θ + (j − i)·2π/3) ), i, j = 0..2
-  Real N = std::abs(**mRatio); 
-  Real theta = std::arg(**mRatio); 
-  Real k0 = mZeroSequencePassthrough ? 1. : 0.;
-
-  if (theta == 0. && k0 == 1.){
-    mTurnsRatio = N * Matrix::Identity(3,3);
-  } else{
-    mTurnsRatio = Matrix(3,3); 
-    for (int i = 0; i < 3; i++){
-      for (int j = 0; j < 3; j++){
-        mTurnsRatio(i,j) = N * (k0 / 3 + (2./3.) * std::cos(theta + (j - i) * (2*PI/3) ) );
-      }
-    }
-  }
+  // Ideal stages (after the swap, so terminal 0 is the HV side)
+  const Real N = std::abs(**mRatio);
+  const Real theta = std::arg(**mRatio);
+  mStageLV = idealStage(N, theta, mWindingConnection[1], false);
   SPDLOG_LOGGER_INFO(mSLog,
-                     "Turns ratio matrix T (N = {}, phase shift = {} [deg], "
-                     "k0 = {}) = {}",
-                     N, theta * 180. / PI, k0,
-                     Logger::matrixToString(mTurnsRatio));
+                     "LV stage (N = {}, phase shift = {} [deg]): Cp = {}, "
+                     "Mt = {}, Ci = {}",
+                     N, theta * 180. / PI, Logger::matrixToString(mStageLV.Cp),
+                     Logger::matrixToString(mStageLV.Mt),
+                     Logger::matrixToString(mStageLV.Ci));
+
+  if (mWindingConnection[0] != WindingConnection::WyeGrounded) {
+    const Bool floating = mWindingConnection[0] == WindingConnection::Wye &&
+                          mWindingConnection[1] == WindingConnection::Wye;
+    mStageHV = idealStage(1., 0., mWindingConnection[0], floating);
+    SPDLOG_LOGGER_INFO(mSLog,
+                       "HV stage (floating guard = {}): Cp = {}, Mt = {}, "
+                       "Ci = {}",
+                       floating, Logger::matrixToString(mStageHV->Cp),
+                       Logger::matrixToString(mStageHV->Mt),
+                       Logger::matrixToString(mStageHV->Ci));
+
+    // Append the HV stage nodes so the existing indices stay the same
+    const UInt base = mWithResistiveLosses ? 3 : 2;
+    mVnHVInner = base;
+    mVnHVCurrent = base + 1;
+    setVirtualNodeNumber(base + 2);
+    for (auto vn : mVirtualNodes)
+      vn->initialize(mFrequencies);
+  }
+
+  // Series chain: node(0) -> [HV stage] -> hvEnd -> R -> vn2 -> L -> vn0
+  auto hvEnd = mStageHV ? mVirtualNodes[mVnHVInner] : node(0);
 
   // Create series sub components
   mSubInductor =
@@ -119,16 +135,16 @@ void EMT::Ph3::Transformer::createSubComponents() {
   addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 
-  if (mNumVirtualNodes == 3) {
+  if (mWithResistiveLosses) {
     mSubResistor =
         std::make_shared<EMT::Ph3::Resistor>(**mName + "_res", mLogLevel);
     addMNASubComponent(mSubResistor, MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
                        MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
     mSubResistor->setParameters(mResistance);
-    mSubResistor->connect({node(0), mVirtualNodes[2]});
+    mSubResistor->connect({hvEnd, mVirtualNodes[2]});
     mSubInductor->connect({mVirtualNodes[2], mVirtualNodes[0]});
   } else {
-    mSubInductor->connect({node(0), mVirtualNodes[0]});
+    mSubInductor->connect({hvEnd, mVirtualNodes[0]});
   }
 
   // Create parallel sub components (three-phase power)
@@ -235,8 +251,10 @@ void EMT::Ph3::Transformer::initializeParentFromNodesAndTerminals(
   **mIntfCurrent = iInit.real();
   **mIntfVoltage = vInitABC.real();
 
-  if (mNumVirtualNodes == 3)
+  if (mWithResistiveLosses)
     mVirtualNodes[2]->setInitialVoltage(initialSingleVoltage(0));
+  if (mStageHV)
+    mVirtualNodes[mVnHVInner]->setInitialVoltage(initialSingleVoltage(0));
 
   SPDLOG_LOGGER_INFO(
       mSLog,
@@ -267,76 +285,33 @@ void EMT::Ph3::Transformer::mnaParentInitialize(
 
 void EMT::Ph3::Transformer::mnaCompApplySystemMatrixStamp(
     SparseMatrixRow &systemMatrix) {
-  // Ideal transformer equations
-  if (terminalNotGrounded(0)) {
-    Math::setMatrixElement(
-        systemMatrix, mVirtualNodes[0]->matrixNodeIndex(PhaseType::A),
-        mVirtualNodes[1]->matrixNodeIndex(PhaseType::A), -1.);
-    Math::setMatrixElement(
-        systemMatrix, mVirtualNodes[0]->matrixNodeIndex(PhaseType::B),
-        mVirtualNodes[1]->matrixNodeIndex(PhaseType::B), -1.);
-    Math::setMatrixElement(
-        systemMatrix, mVirtualNodes[0]->matrixNodeIndex(PhaseType::C),
-        mVirtualNodes[1]->matrixNodeIndex(PhaseType::C), -1.);
+  auto vnIdx = [this](UInt vn) {
+    return std::array<UInt, 3>{
+        mVirtualNodes[vn]->matrixNodeIndex(PhaseType::A),
+        mVirtualNodes[vn]->matrixNodeIndex(PhaseType::B),
+        mVirtualNodes[vn]->matrixNodeIndex(PhaseType::C)};
+  };
+  auto termIdx = [this](UInt t) {
+    return std::array<UInt, 3>{matrixNodeIndex(t, 0), matrixNodeIndex(t, 1),
+                               matrixNodeIndex(t, 2)};
+  };
 
-    Math::setMatrixElement(systemMatrix,
-                           mVirtualNodes[1]->matrixNodeIndex(PhaseType::A),
-                           mVirtualNodes[0]->matrixNodeIndex(PhaseType::A), 1.);
-    Math::setMatrixElement(systemMatrix,
-                           mVirtualNodes[1]->matrixNodeIndex(PhaseType::B),
-                           mVirtualNodes[0]->matrixNodeIndex(PhaseType::B), 1.);
-    Math::setMatrixElement(systemMatrix,
-                           mVirtualNodes[1]->matrixNodeIndex(PhaseType::C),
-                           mVirtualNodes[0]->matrixNodeIndex(PhaseType::C), 1.);
-  }
-  if (terminalNotGrounded(1)) {
-    // loop through T matrix updating the system matrix 
-    for (int i = 0; i < 3; i++){
-      for (int j = 0; j < 3; j++){
-        if (mTurnsRatio(j, i) != 0.)
-          Math::setMatrixElement(systemMatrix, matrixNodeIndex(1, i),
-                                mVirtualNodes[1]->matrixNodeIndex(static_cast<PhaseType>(j)),
-                                mTurnsRatio(j, i));
-        if (mTurnsRatio(i,j) != 0.)
-          Math::setMatrixElement(systemMatrix, 
-                                mVirtualNodes[1]->matrixNodeIndex(static_cast<PhaseType>(i)),
-                                matrixNodeIndex(1,j), -mTurnsRatio(i,j));
-      }
-    }
+  // Ideal transformer equations
+  stampIdealStage(systemMatrix, mStageLV, vnIdx(0), termIdx(1), vnIdx(1),
+                  !terminalNotGrounded(1));
+  SPDLOG_LOGGER_INFO(mSLog, "LV stage: p = vnode 0, t = terminal 1, i = vnode 1");
+  if (mStageHV) {
+    stampIdealStage(systemMatrix, *mStageHV, vnIdx(mVnHVInner), termIdx(0),
+                    vnIdx(mVnHVCurrent), !terminalNotGrounded(0));
+    SPDLOG_LOGGER_INFO(mSLog,
+                       "HV stage: p = vnode {}, t = terminal 0, i = vnode {}",
+                       mVnHVInner, mVnHVCurrent);
   }
 
   // Add subcomps to system matrix
   for (auto subcomp : mSubComponents)
     if (auto mnasubcomp = std::dynamic_pointer_cast<MNAInterface>(subcomp))
       mnasubcomp->mnaApplySystemMatrixStamp(systemMatrix);
-
-  if (terminalNotGrounded(0)) {
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(-1.0, 0)),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::A),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::A));
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(-1.0, 0)),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::B),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::B));
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(-1.0, 0)),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::C),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::C));
-
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(1.0, 0)),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::A),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::A));
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(1.0, 0)),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::B),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::B));
-    SPDLOG_LOGGER_INFO(mSLog, "Add {:s} to system at ({:d},{:d})",
-                       Logger::complexToString(Complex(1.0, 0)),
-                       mVirtualNodes[1]->matrixNodeIndex(PhaseType::C),
-                       mVirtualNodes[0]->matrixNodeIndex(PhaseType::C));
-  }
 }
 
 void EMT::Ph3::Transformer::mnaParentAddPreStepDependencies(

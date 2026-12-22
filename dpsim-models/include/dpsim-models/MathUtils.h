@@ -158,6 +158,10 @@ public:
   /// To convert single phase power to symmetrical three phase
   static Matrix singlePhasePowerToThreePhase(Real power);
 
+  /// 3x3 real turns matrix of a three-phase ideal transformer winding
+  /// N = |ratio|, theta = arg(ratio) [rad], k0 = zero-sequence gain (0 or 1)
+  static Matrix turnsRatioMatrix(Real N, Real theta, Real k0);
+
   /// PCC-side injected power from an averaged-VSI filter-side power reference,
   /// correcting the loss across the coupling resistance rc (S = 1.5*Vpeak*I*).
   static std::pair<Real, Real>

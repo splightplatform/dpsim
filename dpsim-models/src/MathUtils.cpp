@@ -229,6 +229,19 @@ Matrix Math::singlePhaseParameterToThreePhase(Real parameter) {
   return param_3ph;
 }
 
+Matrix Math::turnsRatioMatrix(Real N, Real theta, Real k0) {
+  /// Tij = N · ( k₀/3 + ⅔ · cos(θ + (j − i) · 120°) )
+  if (theta == 0. && k0 == 1.)
+    return N * Matrix::Identity(3, 3);
+
+  Matrix T(3, 3);
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++)
+      T(i, j) =
+          N * (k0 / 3 + (2. / 3.) * std::cos(theta + (j - i) * (2 * PI / 3)));
+  return T;
+}
+
 Matrix Math::singlePhasePowerToThreePhase(Real power) {
   Matrix power_3ph = Matrix::Zero(3, 3);
   power_3ph << power / 3., 0., 0., 0., power / 3., 0., 0, 0., power / 3.;

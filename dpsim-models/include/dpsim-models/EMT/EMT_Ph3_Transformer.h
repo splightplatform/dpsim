@@ -10,7 +10,10 @@
 
 #include <dpsim-models/Base/Base_Ph3_Transformer.h>
 #include <dpsim-models/CompositePowerComp.h>
+#include <optional>
+
 #include <dpsim-models/EMT/EMT_Ph3_Capacitor.h>
+#include <dpsim-models/EMT/EMT_Ph3_IdealStage.h>
 #include <dpsim-models/EMT/EMT_Ph3_Inductor.h>
 #include <dpsim-models/EMT/EMT_Ph3_Resistor.h>
 #include <dpsim-models/Solver/MNAInterface.h>
@@ -45,8 +48,13 @@ private:
   Matrix mSnubberCapacitance1;
   /// Snubber capacitance 2
   Matrix mSnubberCapacitance2;
-  /// 3×3 real turns matrix T, v_vn0 = T·v_LV; built in createSubComponents()
-  Matrix mTurnsRatio;
+  /// Ideal stages, built in createSubComponents(). LV: vn0 -> node(1), current
+  /// vn1. HV: node(0) -> HV inner, only when terminal 0 is Y or D
+  IdealStage mStageLV;
+  std::optional<IdealStage> mStageHV;
+  /// HV stage virtual nodes, appended after the existing ones
+  UInt mVnHVInner = 0;
+  UInt mVnHVCurrent = 0;
 
   /// Boolean for considering resistive losses with sub resistor
   Bool mWithResistiveLosses;

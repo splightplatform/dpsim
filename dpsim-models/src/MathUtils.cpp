@@ -230,6 +230,7 @@ Matrix Math::singlePhaseParameterToThreePhase(Real parameter) {
 }
 
 Matrix Math::turnsRatioMatrix(Real N, Real theta, Real k0) {
+  """Tij = N · ( k₀/3 + ⅔ · cos(θ + (j − i) · 120°) )"""
   if (theta == 0. && k0 == 1.)
     return N * Matrix::Identity(3, 3);
 
